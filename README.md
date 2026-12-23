@@ -25,3 +25,9 @@ Webhook URL (Razorpay Dashboard > Settings > Webhooks): https://YOURSITE/api/rzp
 Events: payment.captured and order.paid.
 Without the keys, the site still works: orders are placed without payment and confirmed on WhatsApp.
 Orders show "Awaiting payment" until payment is verified, then become "New" with a "Paid online" tag. Stock is reduced only after payment.
+
+## Razorpay keys (Admin > Payments)
+Open `/#admin`, sign in, go to **Payments**, paste the Razorpay Key ID and Key Secret and press **Save & verify**.
+The keys are checked with Razorpay, then stored encrypted on the server (Netlify Blobs); the secret is never sent back to the browser.
+Set `ADMIN_PASSWORD` and `ADMIN_SECRET` in Netlify first. If `ADMIN_SECRET` is changed later, re-enter the keys.
+The environment variables above still work as a fallback if nothing is saved in Admin > Payments.

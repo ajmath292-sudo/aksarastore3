@@ -1,5 +1,6 @@
 // Aksara Herbals backend (Netlify Functions v2 + Netlify Blobs: no external database needed).
 // Env vars (Netlify dashboard): ADMIN_PASSWORD (required for real use), ADMIN_SECRET (any long random text)
+// Razorpay keys are entered in Admin > Payments (stored encrypted in Netlify Blobs). Env vars RAZORPAY_KEY_ID / RAZORPAY_KEY_SECRET / RAZORPAY_WEBHOOK_SECRET still work as a fallback.
 import { getStore } from '@netlify/blobs';
 import crypto from 'node:crypto';
 import { readFileSync } from 'node:fs';
@@ -17,8 +18,25 @@ const authed = (req) => {
   if (!e || !m || +e < Date.now()) return false;
   const x = mac(e); return x.length === m.length && crypto.timingSafeEqual(Buffer.from(x), Buffer.from(m));
 };
-const RK = () => process.env.RAZORPAY_KEY_ID, RSEC = () => process.env.RAZORPAY_KEY_SECRET;
-const payOn = () => !!(RK() && RSEC());
+// --- Razorpay keys: saved from Admin > Payments, encrypted (AES-256-GCM) before they touch storage ---
+const encKey = () => crypto.createHash('sha256').update('pay:' + SECRET()).digest();
+const enc = (t) => { const iv = crypto.randomBytes(12), c = crypto.createCipheriv('aes-256-gcm', encKey(), iv), d = Buffer.concat([c.update(String(t), 'utf8'), c.final()]); return Buffer.concat([iv, c.getAuthTag(), d]).toString('base64'); };
+const dec = (t) => { try { const b = Buffer.from(String(t || ''), 'base64'), d = crypto.createDecipheriv('aes-256-gcm', encKey(), b.subarray(0, 12)); d.setAuthTag(b.subarray(12, 28)); return Buffer.concat([d.update(b.subarray(28)), d.final()]).toString('utf8'); } catch { return ''; } };
+async function loadPay(db) {
+  const r = await db.get('pay', { type: 'json' }).catch(() => null);
+  if (r && r.id) { const sec = dec(r.sec); if (sec) return { id: r.id, secret: sec, whs: dec(r.whs), on: true, src: 'dashboard' }; }
+  const id = process.env.RAZORPAY_KEY_ID || '', secret = process.env.RAZORPAY_KEY_SECRET || '';
+  return { id, secret, whs: process.env.RAZORPAY_WEBHOOK_SECRET || '', on: !!(id && secret), src: id && secret ? 'env' : 'none' };
+}
+const payInfo = (P, req) => ({ on: P.on, src: P.src, keyId: P.on ? P.id : '', mode: !P.on ? '' : /^rzp_live_/.test(P.id) ? 'live' : 'test', webhookSet: !!P.whs, webhookUrl: new URL(req.url).origin + '/api/rzp-webhook' });
+async function rzpCheck(id, secret) {
+  try {
+    const r = await fetch('https://api.razorpay.com/v1/orders?count=1', { headers: { authorization: 'Basic ' + Buffer.from(id + ':' + secret).toString('base64') }, signal: AbortSignal.timeout(8000) });
+    if (r.ok) return { ok: true };
+    if (r.status === 401) return { ok: false, msg: 'Razorpay rejected these keys. Please check the Key ID and Key Secret, and that both are Test keys or both are Live keys.' };
+    return { ok: false, msg: 'Razorpay could not verify the keys right now (status ' + r.status + '). Nothing was saved. Please try again.' };
+  } catch { return { ok: false, msg: 'Could not reach Razorpay to verify the keys. Nothing was saved. Please try again.' }; }
+}
 const hmac = (k, t) => crypto.createHmac('sha256', k).update(t).digest('hex');
 const same = (x, y) => x.length === y.length && crypto.timingSafeEqual(Buffer.from(x), Buffer.from(y));
 async function markPaid(db, rzpOrder, payId) {
@@ -52,6 +70,7 @@ async function listAll(db, prefix) {
 
 export default async (req) => {
   const db = getStore('aksara');
+  const PAY = await loadPay(db);
   const path = new URL(req.url).pathname.replace(/^\/api\//, '');
   const m = req.method;
   let body = {}, raw = '';
@@ -60,7 +79,7 @@ export default async (req) => {
   try {
     if (path === 'store' && m === 'GET') {
       const s = await db.get('store', { type: 'json' });
-      if (!s) return J({ empty: true, pay: payOn() }); const { coupons, ...pub } = s; return J({ ...pub, pay: payOn() });
+      if (!s) return J({ empty: true, pay: PAY.on }); const { coupons, ...pub } = s; return J({ ...pub, pay: PAY.on });
     }
     if (path === 'login' && m === 'POST') {
       await new Promise(r => setTimeout(r, 400));
@@ -91,25 +110,25 @@ export default async (req) => {
       if (code) { const c = (S.coupons || []).find(x => x.active && x.code === code);
         if (!c || sub < (c.min || 0)) return J({ error: 'Coupon is not valid for this order' }, 400);
         disc = c.type === 'pct' ? Math.round(sub * c.value / 100) : Math.min(c.value, sub); cp = code; }
-      if (!payOn()) { items.forEach(i => { const p = S.prods.find(x => x.id === i.id); p.stock -= i.qty; }); delete S.seed; await db.setJSON('store', S); }
+      if (!PAY.on) { items.forEach(i => { const p = S.prods.find(x => x.id === i.id); p.stock -= i.qty; }); delete S.seed; await db.setJSON('store', S); }
       const o = { id: rid('AK'), at: new Date().toISOString(), name, phone, addr, items, total: sub - disc + (sub < cfg.free ? cfg.ship : 0), coupon: cp, discount: disc, status: 'New' };
-      if (payOn()) {
+      if (PAY.on) {
         o.status = 'Awaiting payment';
-        const rr = await fetch('https://api.razorpay.com/v1/orders', { method: 'POST', headers: { 'content-type': 'application/json', authorization: 'Basic ' + Buffer.from(RK() + ':' + RSEC()).toString('base64') }, body: JSON.stringify({ amount: o.total * 100, currency: 'INR', receipt: o.id, notes: { order: o.id } }) });
+        const rr = await fetch('https://api.razorpay.com/v1/orders', { method: 'POST', headers: { 'content-type': 'application/json', authorization: 'Basic ' + Buffer.from(PAY.id + ':' + PAY.secret).toString('base64') }, body: JSON.stringify({ amount: o.total * 100, currency: 'INR', receipt: o.id, notes: { order: o.id } }) });
         const rj = await rr.json().catch(() => ({}));
         if (!rr.ok || !rj.id) return J({ error: 'Payment could not be started. Please try again.' }, 502);
         o.rzp = rj.id; await db.setJSON('order:' + o.id, o); await db.setJSON('rzp:' + rj.id, { id: o.id });
-        return J({ ok: true, id: o.id, total: o.total, keyId: RK(), orderId: rj.id, amount: o.total * 100 });
+        return J({ ok: true, id: o.id, total: o.total, keyId: PAY.id, orderId: rj.id, amount: o.total * 100 });
       }
       await db.setJSON('order:' + o.id, o); return J({ ok: true, id: o.id, total: o.total });
     }
     if (path === 'verify' && m === 'POST') {
       const oid = clip(body.razorpay_order_id, 60), pid = clip(body.razorpay_payment_id, 60), sig = clip(body.razorpay_signature, 128);
-      if (!payOn() || !same(hmac(RSEC(), oid + '|' + pid), sig)) return J({ error: 'Payment verification failed' }, 400);
+      if (!PAY.on || !same(hmac(PAY.secret, oid + '|' + pid), sig)) return J({ error: 'Payment verification failed' }, 400);
       const o = await markPaid(db, oid, pid); return o ? J({ ok: true, id: o.id }) : J({ error: 'Order not found' }, 404);
     }
     if (path === 'rzp-webhook' && m === 'POST') {
-      const ws = process.env.RAZORPAY_WEBHOOK_SECRET; if (!ws) return J({ error: 'Not enabled' }, 404);
+      const ws = PAY.whs; if (!ws) return J({ error: 'Not enabled' }, 404);
       if (!same(hmac(ws, raw), req.headers.get('x-razorpay-signature') || '')) return J({ error: 'Bad signature' }, 400);
       const pay = body?.payload?.payment?.entity;
       if ((body.event === 'payment.captured' || body.event === 'order.paid') && pay?.order_id) await markPaid(db, pay.order_id, pay.id);
@@ -141,6 +160,29 @@ export default async (req) => {
       if (!Array.isArray(body.prods) || body.prods.length > 500) return J({ error: 'Invalid data' }, 400);
       const old = (await db.get('store', { type: 'json' })) || {};
       await db.setJSON('store', { coupons: Array.isArray(body.coupons) ? body.coupons.slice(0, 100) : (old.coupons || []), prods: body.prods, cfg: body.cfg || {}, pol: body.pol || {}, reviews: Array.isArray(body.reviews) ? body.reviews.slice(0, 200) : [] }); return J({ ok: true });
+    }
+    if (a === 'pay' && m === 'GET') return J(payInfo(PAY, req));
+    if (a === 'pay' && m === 'PUT') {
+      if (body.remove) { await db.delete('pay'); return J({ ok: true, ...payInfo(await loadPay(db), req) }); }
+      const keyId = clip(body.keyId, 60);
+      if (!/^rzp_(test|live)_[A-Za-z0-9]{8,40}$/.test(keyId)) return J({ error: 'Key ID should look like rzp_test_xxxxxxxxxxxx or rzp_live_xxxxxxxxxxxx' }, 400);
+      let secret = String(body.keySecret || '').trim();
+      if (!secret) { if (PAY.src === 'dashboard' && PAY.id === keyId) secret = PAY.secret; else return J({ error: 'Please enter the Key Secret' }, 400); }
+      if (!/^\S{10,80}$/.test(secret)) return J({ error: 'The Key Secret looks wrong. Please copy it again without spaces.' }, 400);
+      let whs = String(body.webhookSecret || '').trim();
+      if (!whs && PAY.src === 'dashboard') whs = PAY.whs;
+      if (whs && !/^\S{6,100}$/.test(whs)) return J({ error: 'The webhook secret looks wrong. Please copy it again without spaces.' }, 400);
+      const chk = await rzpCheck(keyId, secret); if (!chk.ok) return J({ error: chk.msg }, 400);
+      await db.setJSON('pay', { id: keyId, sec: enc(secret), whs: whs ? enc(whs) : '', at: new Date().toISOString() });
+      return J({ ok: true, ...payInfo(await loadPay(db), req) });
+    }
+    if (a === 'ip' && m === 'GET') {
+      try { const r = await fetch('https://api.ipify.org?format=json', { signal: AbortSignal.timeout(6000) }); const j = await r.json(); return J({ ip: String(j.ip || '') }); }
+      catch { return J({ error: 'Could not detect the server IP right now. Please try again.' }, 502); }
+    }
+    if (a === 'pay-test' && m === 'POST') {
+      if (!PAY.on) return J({ error: 'Razorpay is not connected yet' }, 400);
+      const chk = await rzpCheck(PAY.id, PAY.secret); return chk.ok ? J({ ok: true, ...payInfo(PAY, req) }) : J({ error: chk.msg }, 400);
     }
     if (a === 'image' && m === 'POST') {
       const mt = /^data:(image\/(?:jpeg|png|webp));base64,(.+)$/.exec(body.data || '');
